@@ -210,11 +210,11 @@ erDiagram
 - **Live Entitlement Re-Evaluation on Scheduled Runs**: When Airflow triggers a post-EOD `ReportConfig`, the export worker fetches the owner's **current** `UserProfile` at execution time. If a user was revoked from entity `US01` or cost center `CC200` between scheduling the report and EOD close, the run either fails with `access denied` or automatically excludes revoked cost centers.
 - **Download Authorization**: `GET /api/v1/report-runs/{runId}/download` checks `run.OwnerUserID == caller.UserID || caller.Role == "admin"`, blocking cross-user file access (`403 Forbidden`).
 
-### 4.2 CSV-Only Exports (Up to 100 Columns x Multi-Million Rows)
+### 4.3 CSV-Only Exports (Up to 100 Columns x Multi-Million Rows)
 - **Why CSV over XLS/XLSX**: Excel has a hard limit of **1,048,576 rows per worksheet** and requires heavy XML/ZIP memory structures. Streaming CSV with a UTF-8 BOM + formula-injection sanitization (`=`, `+`, `-`, `@` prefixed with `'`) supports millions of rows x 100 columns in **O(1) memory** and opens cleanly in Excel, Python, and BI tools.
 - **Wide-Schema Handling (100 Columns)**: Interactive pagination hydrates dynamic columns (`attr_01`..`attr_85`) only for the sliced page (`O(pageSize)`), while exports project only visible columns in the user's captured AG Grid column order (`gridApi.getColumnState()`).
 
-### 4.3 Multi-Cloud Warehouse Abstraction (`ProviderRegistry`)
+### 4.4 Multi-Cloud Warehouse Abstraction (`ProviderRegistry`)
 - Every `ReportConfig` declares its `provider` (`bigquery` | `maxcompute` | `mock`), routed through a clean Go interface ([TrialBalanceRepository](file:///Users/dhwaj/sandbox/go-grid-api/internal/repository/trialbalance.go)).
 - **Google BigQuery (GCP)**:
   - Partition by `fiscal_period` (`DATE`), cluster by `(entity_code, seg3_cost_center, seg2_account)`.
@@ -225,16 +225,16 @@ erDiagram
   - Use **MCQA (Interactive Query)** for low-latency paginated UI reads on partitioned tables.
   - Use **Tunnel Download Sessions** (parallel shard streaming) or native `UNLOAD ... INTO LOCATION 'oss://...'` for multi-million-row scheduled CSV exports.
 
-### 4.4 Async Worker Pool, Object Storage & Pre-Signed Downloads
+### 4.5 Async Worker Pool, Object Storage & Pre-Signed Downloads
 - **Why Async + Object Storage (S3 / GCS / OSS)**: Synchronous HTTP downloads tie up Go goroutines and load balancer connections during multi-minute warehouse scans. Decoupling via `ReportRun` (`queued -> running -> completed | failed`) gives users instant `202 Accepted` feedback and durable download history.
 - **Distributed Worker Safety**: In production with multiple Go pods, workers claim jobs atomically from Postgres via `SELECT ... FROM report_runs WHERE status = 'queued' ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1`.
 - **Offloading Downloads**: In the prototype, Go streams from `LocalS3Store` (`.data/s3/...`). In production, `GET /api/v1/report-runs/{runId}/download` generates a short-lived (e.g., 5-minute) **S3 / GCS / OSS Pre-Signed URL** and returns `302 Found` so 3,000 concurrent users download directly from object storage.
 
-### 4.5 Airflow / Cloud Composer Idempotency & Retention
+### 4.6 Airflow / Cloud Composer Idempotency & Retention
 - **Idempotent EOD Trigger**: Airflow retries tasks on transient network failures. Passing `idempotencyKey` (e.g., `airflow:global_eod_tb:2026-12-12`) backed by a unique Postgres index on `(report_id, reporting_date, idempotency_key)` guarantees retries never create duplicate warehouse scans or duplicate files.
 - **Dual Retention Policy**: Each `ReportConfig` defines both `retention.days` (time-based expiry `expires_at`) and `retention.maxRuns` (count cap per report). The background sweeper purges expired objects from S3 and Postgres; in production, pair this with S3/GCS/OSS bucket lifecycle rules as a safety net.
 
-### 4.6 Financial Precision & Concurrency (3k Peak Concurrent Users)
+### 4.7 Financial Precision & Concurrency (3k Peak Concurrent Users)
 - **Numeric Precision**: The prototype uses `float64` to remain zero-dependency. In production, store amounts as BigQuery `NUMERIC`/`BIGNUMERIC` (or MaxCompute `DECIMAL(38,6)`) and represent them in Go using `shopspring/decimal` or scaled `int64` minor units.
 - **Connection Pooling**: Place **PgBouncer** in transaction-pooling mode in front of Postgres with `pgxpool` in Go so 3k concurrent HTTP requests share a small pool of Postgres connections.
 
