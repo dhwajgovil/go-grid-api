@@ -1,0 +1,14 @@
+# Frontend dependencies & build
+web/node_modules/
+web/dist/
+
+# Go binaries
+*.exe
+go-grid-api
+
+# Local S3 export emulator directory
+.data/
+
+# OS / IDE
+.DS_Store
+.env
