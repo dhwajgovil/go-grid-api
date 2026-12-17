@@ -1,0 +1,41 @@
+# GKE External HTTP(S) Load Balancer Ingress
+# Routes /api/* and /healthz directly to Go API pods (bypassing Nginx for high throughput),
+# and routes /* to the React/Nginx SPA pods.
+#
+# For HTTPS in production:
+#   1. Reserve a global static IP: gcloud compute addresses create go-grid-ip --global
+#   2. Create a ManagedCertificate for your domain and uncomment the annotations below.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: go-grid-ingress
+  namespace: finance-reporting
+  annotations:
+    kubernetes.io/ingress.class: "gce"
+    # kubernetes.io/ingress.global-static-ip-name: "go-grid-ip"
+    # networking.gke.io/managed-certificates: "go-grid-cert"
+spec:
+  rules:
+    - http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: go-grid-api
+                port:
+                  number: 8080
+          - path: /healthz
+            pathType: Exact
+            backend:
+              service:
+                name: go-grid-api
+                port:
+                  number: 8080
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: go-grid-web
+                port:
+                  number: 80

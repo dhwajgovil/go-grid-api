@@ -1,0 +1,143 @@
+name: CD - Build & Deploy to GKE
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      skip_tests:
+        description: "Skip CI test gate (emergency rollback/redeploy only)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: cd-gke-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write # Required for keyless GCP Workload Identity Federation (OIDC)
+
+env:
+  GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+  GCP_REGION: ${{ vars.GCP_REGION }}
+  ARTIFACT_REPO: ${{ vars.ARTIFACT_REPO }}
+  GKE_CLUSTER_NAME: ${{ vars.GKE_CLUSTER_NAME }}
+  GKE_CLUSTER_LOCATION: ${{ vars.GKE_CLUSTER_LOCATION }}
+  GCP_APP_SERVICE_ACCOUNT: ${{ vars.GCP_APP_SERVICE_ACCOUNT }}
+  K8S_NAMESPACE: finance-reporting
+
+jobs:
+  ci-gate:
+    if: ${{ !inputs.skip_tests }}
+    uses: ./.github/workflows/ci.yml
+
+  build-and-deploy:
+    name: Push Images to Artifact Registry & Deploy to GKE
+    runs-on: ubuntu-latest
+    needs: [ci-gate]
+    if: ${{ always() && (needs.ci-gate.result == 'success' || needs.ci-gate.result == 'skipped') }}
+    environment: gke-prod
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate required repository variables
+        run: |
+          for var in GCP_PROJECT_ID GCP_REGION ARTIFACT_REPO GKE_CLUSTER_NAME GKE_CLUSTER_LOCATION; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Missing GitHub Repository Variable: $var (see deploy/gke-setup.md)"
+              exit 1
+            fi
+          done
+
+      - name: Authenticate to GCP via Workload Identity Federation
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_WIF_SERVICE_ACCOUNT }}
+
+      - name: Setup Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          install_components: gke-gcloud-auth-plugin
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Compute immutable image tags
+        id: images
+        run: |
+          REGISTRY="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${ARTIFACT_REPO}"
+          TAG="${GITHUB_SHA::12}"
+          echo "api_image=${REGISTRY}/go-grid-api:${TAG}" >> "$GITHUB_OUTPUT"
+          echo "api_latest=${REGISTRY}/go-grid-api:latest" >> "$GITHUB_OUTPUT"
+          echo "web_image=${REGISTRY}/go-grid-web:${TAG}" >> "$GITHUB_OUTPUT"
+          echo "web_latest=${REGISTRY}/go-grid-web:latest" >> "$GITHUB_OUTPUT"
+
+      - name: Build & Push Go API image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          tags: |
+            ${{ steps.images.outputs.api_image }}
+            ${{ steps.images.outputs.api_latest }}
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+
+      - name: Build & Push React/Nginx Web image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./web
+          file: web/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.images.outputs.web_image }}
+            ${{ steps.images.outputs.web_latest }}
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,mode=max,scope=web
+
+      - name: Get GKE cluster credentials
+        uses: google-github-actions/get-gke-credentials@v2
+        with:
+          cluster_name: ${{ env.GKE_CLUSTER_NAME }}
+          location: ${{ env.GKE_CLUSTER_LOCATION }}
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Render Kubernetes manifests with immutable image digests
+        run: |
+          mkdir -p /tmp/k8s-rendered
+          cp deploy/k8s/*.yaml /tmp/k8s-rendered/
+
+          API_IMG="${{ steps.images.outputs.api_image }}"
+          WEB_IMG="${{ steps.images.outputs.web_image }}"
+
+          sed -i "s|__API_IMAGE__|${API_IMG}|g" /tmp/k8s-rendered/02-api-deployment.yaml
+          sed -i "s|__WEB_IMAGE__|${WEB_IMG}|g" /tmp/k8s-rendered/03-web-deployment.yaml
+
+          if [ -n "${GCP_APP_SERVICE_ACCOUNT}" ]; then
+            sed -i "s|__API_GCP_SA__|${GCP_APP_SERVICE_ACCOUNT}|g" /tmp/k8s-rendered/00-namespace.yaml
+          else
+            # Remove Workload Identity annotation if not yet bound
+            sed -i '/iam.gke.io\/gcp-service-account/d' /tmp/k8s-rendered/00-namespace.yaml
+          fi
+
+      - name: Apply manifests to GKE
+        run: |
+          kubectl apply -f /tmp/k8s-rendered/00-namespace.yaml
+          kubectl apply -f /tmp/k8s-rendered/01-configmap.yaml
+          kubectl apply -f /tmp/k8s-rendered/02-api-deployment.yaml
+          kubectl apply -f /tmp/k8s-rendered/03-web-deployment.yaml
+          kubectl apply -f /tmp/k8s-rendered/04-ingress.yaml
+
+      - name: Wait for GKE rollouts to succeed
+        run: |
+          kubectl rollout status deployment/go-grid-api -n "${K8S_NAMESPACE}" --timeout=180s
+          kubectl rollout status deployment/go-grid-web -n "${K8S_NAMESPACE}" --timeout=180s
+          kubectl get pods,svc,ingress -n "${K8S_NAMESPACE}"

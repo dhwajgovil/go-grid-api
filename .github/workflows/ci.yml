@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "feature/**"]
+  pull_request:
+    branches: ["main"]
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend-test:
+    name: Go Vet, Race Tests & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit & concurrency tests (-race)
+        run: go test -race -v ./...
+
+      - name: Compile Go binary
+        run: go build -o /tmp/go-grid-api .
+
+  frontend-build:
+    name: React TypeScript Check & Vite Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check & production build
+        run: npm run build
+
+  docker-and-k8s-validate:
+    name: Validate Dockerfiles & K8s YAML
+    runs-on: ubuntu-latest
+    needs: [backend-test, frontend-build]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Go API image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+
+      - name: Build React/Nginx Web image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./web
+          file: web/Dockerfile
+          push: false
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,mode=max,scope=web
+
+      - name: Validate Kubernetes YAML syntax
+        run: |
+          ruby -ryaml -e '
+            files = Dir.glob("deploy/k8s/*.yaml").sort
+            raise "No manifests found" if files.empty?
+            files.each do |path|
+              docs = YAML.load_stream(File.read(path))
+              docs.each do |doc|
+                raise "Invalid K8s doc in #{path}" unless doc.is_a?(Hash) && doc["apiVersion"] && doc["kind"]
+              end
+              puts "OK: #{path} (#{docs.length} resources)"
+            end
+          '

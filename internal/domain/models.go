@@ -145,10 +145,11 @@ type ReportConfig struct {
 	Provider        ProviderType    `json:"provider"`
 	Filters         ReportFilters   `json:"filters"`
 	Columns         []ColumnConfig  `json:"columns"`
-	FileFormat      FileFormat      `json:"fileFormat"`
-	Schedule        ScheduleConfig  `json:"schedule"`
-	Retention       RetentionPolicy `json:"retention"`
-	DefaultPageSize int             `json:"defaultPageSize"`
+	FileFormat      FileFormat       `json:"fileFormat"`
+	Schedule        ScheduleConfig   `json:"schedule"`
+	Retention       RetentionPolicy  `json:"retention"`
+	Drilldown       *DrilldownConfig `json:"drilldown,omitempty"`
+	DefaultPageSize int              `json:"defaultPageSize"`
 	IsSystem        bool            `json:"isSystem"`
 	CreatedAt       time.Time       `json:"createdAt"`
 	UpdatedAt       time.Time       `json:"updatedAt"`
@@ -175,8 +176,9 @@ type ReportRun struct {
 	ExpiresAt      *time.Time      `json:"expiresAt,omitempty"`
 	Error          string          `json:"error,omitempty"`
 	IdempotencyKey string          `json:"idempotencyKey,omitempty"`
-	Filters        ReportFilters   `json:"filters"`
-	Columns        []ColumnConfig  `json:"-"` // internal snapshot of columns used for export
+	Filters        ReportFilters     `json:"filters"`
+	Drilldown      *DrilldownRequest `json:"drilldown,omitempty"`
+	Columns        []ColumnConfig    `json:"-"` // internal snapshot of columns used for export
 	CreatedAt      time.Time       `json:"createdAt"`
 }
 
@@ -230,6 +232,9 @@ type TrialBalanceQuery struct {
 	// Server-enforced row-level entitlements (derived from UserProfile, NEVER from client params)
 	AllowedEntities    []string
 	AllowedCostCenters []string
+
+	// Optional hierarchical pivot drill-down (nil => flat paginated rows)
+	Drilldown *DrilldownRequest
 }
 
 // SortSpec defines a column sort directive shared across online preview and offline export.
@@ -242,11 +247,12 @@ type SortSpec struct {
 // POST /api/v1/reports/{reportId}/query
 // Any omitted fields inherit defaults from the underlying ReportConfig template.
 type ReportQueryRequest struct {
-	Provider ProviderType   `json:"provider,omitempty"`
-	Filters  *ReportFilters `json:"filters,omitempty"`
-	Sort     SortSpec       `json:"sort,omitempty"`
-	Page     int            `json:"page,omitempty"`
-	PageSize int            `json:"pageSize,omitempty"`
+	Provider  ProviderType      `json:"provider,omitempty"`
+	Filters   *ReportFilters    `json:"filters,omitempty"`
+	Drilldown *DrilldownRequest `json:"drilldown,omitempty"`
+	Sort      SortSpec          `json:"sort,omitempty"`
+	Page      int               `json:"page,omitempty"`
+	PageSize  int               `json:"pageSize,omitempty"`
 }
 
 // ReportSummary holds report-type-specific aggregate metrics (e.g. Trial Balance
@@ -267,6 +273,7 @@ type ReportQueryResponse struct {
 	ReportName   string            `json:"reportName"`
 	ReportType   ReportType        `json:"reportType"`
 	Provider     ProviderType      `json:"provider"`
+	Mode         string            `json:"mode"` // "flat" | "hierarchy"
 	EntityCode   string            `json:"entityCode"`
 	FiscalPeriod string            `json:"fiscalPeriod"`
 	Page         int               `json:"page"`
@@ -275,5 +282,7 @@ type ReportQueryResponse struct {
 	TotalPages   int               `json:"totalPages"`
 	Sort         SortSpec          `json:"sort"`
 	Summary      ReportSummary     `json:"summary"`
+	Drilldown    *DrilldownMeta    `json:"drilldown,omitempty"`
+	Nodes        []HierarchyNode   `json:"nodes,omitempty"`
 	Rows         []TrialBalanceRow `json:"rows"`
 }

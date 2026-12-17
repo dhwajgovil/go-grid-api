@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: finance-reporting
+  labels:
+    app.kubernetes.io/part-of: trial-balance-platform
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: go-grid-api-sa
+  namespace: finance-reporting
+  annotations:
+    # GKE Workload Identity binding: replaced during CD deploy with your GCP Service Account
+    # Grants keyless pod-level access to BigQuery, GCS, and Cloud SQL Postgres.
+    iam.gke.io/gcp-service-account: "__API_GCP_SA__"

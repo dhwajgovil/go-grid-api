@@ -24,20 +24,23 @@ const (
 
 // Handler holds dependencies injected at startup.
 type Handler struct {
-	metadata  repository.MetadataRepository
-	providers *repository.ProviderRegistry
-	exports   *exportsvc.Service
+	metadata    repository.MetadataRepository
+	hierarchies repository.HierarchyRepository
+	providers   *repository.ProviderRegistry
+	exports     *exportsvc.Service
 }
 
 func NewHandler(
 	metadata repository.MetadataRepository,
+	hierarchies repository.HierarchyRepository,
 	providers *repository.ProviderRegistry,
 	exports *exportsvc.Service,
 ) *Handler {
 	return &Handler{
-		metadata:  metadata,
-		providers: providers,
-		exports:   exports,
+		metadata:    metadata,
+		hierarchies: hierarchies,
+		providers:   providers,
+		exports:     exports,
 	}
 }
 
@@ -51,11 +54,12 @@ func NewHandler(
 func (h *Handler) Routes() *http.ServeMux {
 	mux := http.NewServeMux()
 
-	// Health & User Identity / Entitlements
+	// Health, User Identity / Entitlements & Segment Hierarchies
 	mux.HandleFunc("GET /healthz", h.handleHealth)
 	mux.HandleFunc("GET /api/v1/users", h.handleListUsers)
 	mux.HandleFunc("GET /api/v1/me", h.handleMe)
 	mux.HandleFunc("GET /api/v1/entities", h.handleEntities)
+	mux.HandleFunc("GET /api/v1/hierarchies", h.handleListHierarchies)
 
 	// Unified Report Resource (Templates + User-Saved ReportConfigs)
 	mux.HandleFunc("GET /api/v1/reports", h.handleListReports)
@@ -130,6 +134,16 @@ func (h *Handler) handleEntities(w http.ResponseWriter, r *http.Request) {
 		"entities": entities,
 		"periods":  []string{"2026-12", "2026-11", "2026-10", "2026-09", "2025-12"},
 	})
+}
+
+func (h *Handler) handleListHierarchies(w http.ResponseWriter, r *http.Request) {
+	segment := strings.TrimSpace(r.URL.Query().Get("segment"))
+	list, err := h.hierarchies.ListHierarchies(r.Context(), segment)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"hierarchies": list})
 }
 
 // --- Journey 1: Online Paginated Preview / Analysis ---
@@ -225,6 +239,13 @@ func (h *Handler) handleQueryReport(w http.ResponseWriter, r *http.Request) {
 		sortDir = "asc"
 	}
 
+	if req.Drilldown != nil {
+		if _, err := h.hierarchies.ResolveSteps(req.Drilldown.Hierarchies); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
 	q := domain.TrialBalanceQuery{
 		EntityCode:         filters.EntityCode,
 		FiscalPeriod:       filters.FiscalPeriod,
@@ -239,6 +260,7 @@ func (h *Handler) handleQueryReport(w http.ResponseWriter, r *http.Request) {
 		PageSize:           pageSize,
 		AllowedEntities:    user.AllowedEntities,
 		AllowedCostCenters: user.AllowedCostCenters,
+		Drilldown:          req.Drilldown,
 	}
 
 	repo := h.providers.Resolve(q.Provider)

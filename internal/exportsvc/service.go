@@ -33,8 +33,9 @@ type OnDemandExportRequest struct {
 	Provider      domain.ProviderType   `json:"provider,omitempty"`
 	ReportingDate string                `json:"reportingDate,omitempty"`
 	FileFormat    domain.FileFormat     `json:"fileFormat,omitempty"`
-	Filters       *domain.ReportFilters `json:"filters,omitempty"`
-	Sort          domain.SortSpec       `json:"sort,omitempty"`
+	Filters       *domain.ReportFilters    `json:"filters,omitempty"`
+	Drilldown     *domain.DrilldownRequest `json:"drilldown,omitempty"`
+	Sort          domain.SortSpec          `json:"sort,omitempty"`
 	Columns       []domain.ColumnConfig `json:"columns,omitempty"`
 	RetentionDays int                   `json:"retentionDays,omitempty"`
 	TriggerSource string                `json:"triggerSource,omitempty"`
@@ -228,6 +229,7 @@ func (s *Service) EnqueueUserExport(ctx context.Context, user domain.UserProfile
 		ReportingDate: reportingDate,
 		ExpiresAt:     &exp,
 		Filters:       filters,
+		Drilldown:     req.Drilldown,
 		Columns:       cols,
 		CreatedAt:     now,
 	}
@@ -385,6 +387,7 @@ func (s *Service) executeRun(ctx context.Context, workerID int, runID string) {
 		SortDir:            run.Filters.SortDir,
 		AllowedEntities:    owner.AllowedEntities,
 		AllowedCostCenters: owner.AllowedCostCenters,
+		Drilldown:          run.Drilldown,
 	}
 	if query.FiscalPeriod == "" {
 		query.FiscalPeriod = "2026-12"

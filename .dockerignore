@@ -1,0 +1,10 @@
+.git
+.gitignore
+.data
+web
+deploy
+.github
+README.md
+ARCHITECTURE.md
+*.md
+go-grid-api

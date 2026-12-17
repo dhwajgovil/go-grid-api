@@ -24,15 +24,16 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// 1. Metadata & User RBAC repository (swap for Postgres pgxpool later)
+	// 1. Metadata, User RBAC & Segment Hierarchies (swap for Postgres pgxpool later)
 	metaRepo := repository.NewInMemoryMetadataRepo()
+	hierRepo := repository.NewInMemoryHierarchyRepo()
 	entities, err := metaRepo.ListEntities(ctx)
 	if err != nil {
 		log.Fatalf("failed to load entities: %v", err)
 	}
 
 	// 2. Multi-cloud DataProvider registry (BigQuery / MaxCompute / Mock)
-	mockProvider := repository.NewMockTrialBalanceRepo(entities)
+	mockProvider := repository.NewMockTrialBalanceRepo(entities, hierRepo)
 	providers := repository.NewProviderRegistry(mockProvider)
 
 	// 3. S3-compatible ObjectStore (LocalS3Store in dev; AWS S3 / GCS / Alibaba OSS in prod)
@@ -48,7 +49,7 @@ func main() {
 	defer exportService.Stop()
 
 	// 5. HTTP API & Server
-	handler := httpapi.NewHandler(metaRepo, providers, exportService)
+	handler := httpapi.NewHandler(metaRepo, hierRepo, providers, exportService)
 	srv := &http.Server{
 		Addr:              ":" + port,
 		Handler:           httpapi.WithMiddleware(handler.Routes(), allowedOrigin),

@@ -1,0 +1,23 @@
+# Local container parity check before pushing to GKE:
+#   docker compose up --build
+# Open http://localhost:3000
+services:
+  go-grid-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      PORT: "8080"
+      EXPORT_S3_BUCKET: "trial-balance-exports"
+      EXPORT_LOCAL_DIR: "/tmp/s3"
+    ports:
+      - "8080:8080"
+
+  go-grid-web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    depends_on:
+      - go-grid-api
+    ports:
+      - "3000:8080"

@@ -1,7 +1,9 @@
 import type {
   ColumnConfig,
+  DrilldownRequest,
   Entity,
   EODBatchResult,
+  HierarchyDefinition,
   ProviderType,
   ReportConfig,
   ReportFilters,
@@ -43,6 +45,11 @@ async function requestJson<T>(
 export async function fetchUsers(): Promise<UserProfile[]> {
   const data = await requestJson<{ users: UserProfile[] }>('/api/v1/users');
   return data.users;
+}
+
+export async function fetchHierarchies(): Promise<HierarchyDefinition[]> {
+  const data = await requestJson<{ hierarchies: HierarchyDefinition[] }>('/api/v1/hierarchies');
+  return data.hierarchies;
 }
 
 export async function fetchEntities(
@@ -107,6 +114,7 @@ export interface CreateReportRunPayload {
   reportingDate?: string;
   fileFormat?: 'csv';
   filters?: ReportFilters;
+  drilldown?: DrilldownRequest;
   sort?: SortSpec;
   columns?: ColumnConfig[];
   retentionDays?: number;

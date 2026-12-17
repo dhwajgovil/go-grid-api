@@ -12,6 +12,7 @@ import {
   createReportRun,
   deleteReportConfig,
   fetchEntities,
+  fetchHierarchies,
   fetchReportConfigs,
   fetchReportRuns,
   fetchUsers,
@@ -20,6 +21,7 @@ import {
   triggerRetentionCleanup,
   updateReportConfig,
 } from './api';
+import { PivotDrilldownGrid } from './components/PivotDrilldownGrid';
 import { ReportRunsTab } from './components/ReportRunsTab';
 import { ScheduleModal } from './components/ScheduleModal';
 import { ScheduledReportsTab } from './components/ScheduledReportsTab';
@@ -27,15 +29,18 @@ import type {
   ColumnConfig,
   Entity,
   ExplorerQueryState,
+  HierarchyDefinition,
   ProviderType,
   ReportConfig,
   ReportQueryResponse,
   ReportRun,
+  ReportSummary,
   TrialBalanceRow,
   UserProfile,
 } from './types';
 
 type ActiveTab = 'explorer' | 'scheduled' | 'runs';
+type ExplorerViewMode = 'pivot' | 'flat';
 
 const PAGE_SIZES = [25, 50, 100, 250, 500];
 
@@ -56,14 +61,17 @@ export default function App() {
   const [currentUserId, setCurrentUserId] = useState<string>('alice@finance.com');
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
 
-  // Active navigation tab (3 User Journeys)
+  // Active navigation tab (3 User Journeys) & Explorer view mode
   const [activeTab, setActiveTab] = useState<ActiveTab>('explorer');
+  const [viewMode, setViewMode] = useState<ExplorerViewMode>('pivot');
 
   // Reference metadata scoped to logged-in user
   const [entities, setEntities] = useState<Entity[]>([]);
   const [periods, setPeriods] = useState<string[]>(['2026-12']);
+  const [hierarchies, setHierarchies] = useState<HierarchyDefinition[]>([]);
   const [reportConfigs, setReportConfigs] = useState<ReportConfig[]>([]);
   const [runs, setRuns] = useState<ReportRun[]>([]);
+  const [pivotSummary, setPivotSummary] = useState<{ summary: ReportSummary; totalRows: number } | null>(null);
 
   // Active Explorer query state (Journey 1 — driven by ReportConfig ID)
   const [query, setQuery] = useState<ExplorerQueryState>({
@@ -93,11 +101,14 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [scheduleModalOpen, setScheduleModalOpen] = useState(false);
 
-  // 1. Load available demo users once
+  // 1. Load available demo users & segment hierarchies once
   useEffect(() => {
-    fetchUsers()
-      .then((list) => setUsers(list))
-      .catch((err: unknown) => setError(err instanceof Error ? err.message : 'Failed to load users'));
+    Promise.all([fetchUsers(), fetchHierarchies()])
+      .then(([userList, hierList]) => {
+        setUsers(userList);
+        setHierarchies(hierList);
+      })
+      .catch((err: unknown) => setError(err instanceof Error ? err.message : 'Failed to load reference data'));
   }, []);
 
   const refreshRuns = useCallback(async () => {
@@ -161,9 +172,9 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [runs, refreshRuns]);
 
-  // 4. Unified Journey 1 Online Query: POST /api/v1/reports/{reportId}/query
+  // 4. Unified Journey 1 Online Flat Query: POST /api/v1/reports/{reportId}/query
   useEffect(() => {
-    if (!query.entity || !query.reportId) return;
+    if (viewMode !== 'flat' || !query.entity || !query.reportId) return;
     const controller = new AbortController();
     setLoading(true);
     setError(null);
@@ -199,7 +210,46 @@ export default function App() {
       });
 
     return () => controller.abort();
-  }, [currentUserId, query]);
+  }, [viewMode, currentUserId, query]);
+
+  const activeFilters = useMemo(
+    () => ({
+      entityCode: query.entity,
+      fiscalPeriod: query.period,
+      account: query.account,
+      costCenter: query.costCenter,
+      search: query.search,
+    }),
+    [query.entity, query.period, query.account, query.costCenter, query.search]
+  );
+
+  const handlePivotSummaryChange = useCallback((summary: ReportSummary, totalLeafRows: number) => {
+    setPivotSummary({ summary, totalRows: totalLeafRows });
+  }, []);
+
+  const handleExportBranchToS3 = useCallback(
+    async (hierIds: string[], path: string[], branchLabel: string) => {
+      setError(null);
+      try {
+        const today = new Date().toISOString().slice(0, 10);
+        const run = await createReportRun(currentUserId, query.reportId, {
+          reportName: `${branchLabel} (${query.entity})`,
+          provider: query.provider,
+          reportingDate: today,
+          fileFormat: 'csv',
+          filters: activeFilters,
+          drilldown: { hierarchies: hierIds, path },
+        });
+        setToast(
+          `Queued branch S3 CSV export ${run.runId} for "${branchLabel}". Open "Export Runs & S3 Downloads" to download.`
+        );
+        await refreshRuns();
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : 'Failed to queue branch export');
+      }
+    },
+    [currentUserId, query.reportId, query.provider, query.entity, activeFilters, refreshRuns]
+  );
 
   const activeConfig = useMemo(
     () => reportConfigs.find((c) => c.id === query.reportId) ?? reportConfigs[0],
@@ -431,8 +481,9 @@ export default function App() {
   };
 
   // Pagination helpers
+  const activeSummary = viewMode === 'pivot' ? pivotSummary?.summary : pageData?.summary;
   const totalPages = pageData?.totalPages ?? 1;
-  const totalRows = pageData?.totalRows ?? 0;
+  const totalRows = viewMode === 'pivot' ? (pivotSummary?.totalRows ?? 0) : (pageData?.totalRows ?? 0);
   const startRow = totalRows === 0 ? 0 : (query.page - 1) * query.pageSize + 1;
   const endRow = Math.min(query.page * query.pageSize, totalRows);
   const goToPage = (target: number) => {
@@ -445,7 +496,7 @@ export default function App() {
     if (!Number.isNaN(parsed)) goToPage(parsed);
   };
 
-  const ccy = pageData?.summary.currency || activeEntity?.currency || 'USD';
+  const ccy = activeSummary?.currency || activeEntity?.currency || 'USD';
   const activeRunCount = runs.filter((r) => r.status === 'queued' || r.status === 'running').length;
 
   return (
@@ -660,30 +711,32 @@ export default function App() {
           {/* KPI Summary */}
           <section className="kpi-strip">
             <div className="kpi-card">
-              <span className="kpi-label">Entitled Rows ({columnDefs.length} Cols)</span>
+              <span className="kpi-label">
+                Entitled Rows ({viewMode === 'pivot' ? 'Pivot Tree' : `${columnDefs.length} Cols`})
+              </span>
               <strong className="kpi-value">{totalRows.toLocaleString()}</strong>
             </div>
             <div className="kpi-card">
               <span className="kpi-label">Total Opening</span>
               <strong className="kpi-value">
-                {formatAmount(pageData?.summary.openingBalance, ccy)}
+                {formatAmount(activeSummary?.openingBalance, ccy)}
               </strong>
             </div>
             <div className="kpi-card">
               <span className="kpi-label">Total Period Debit</span>
-              <strong className="kpi-value">{formatAmount(pageData?.summary.debit, ccy)}</strong>
+              <strong className="kpi-value">{formatAmount(activeSummary?.debit, ccy)}</strong>
             </div>
             <div className="kpi-card">
               <span className="kpi-label">Total Period Credit</span>
-              <strong className="kpi-value">{formatAmount(pageData?.summary.credit, ccy)}</strong>
+              <strong className="kpi-value">{formatAmount(activeSummary?.credit, ccy)}</strong>
             </div>
             <div className="kpi-card">
               <span className="kpi-label">Report Summary Check</span>
               <strong
-                className={`kpi-badge ${pageData?.summary.balanced ? 'badge-ok' : 'badge-warn'}`}
+                className={`kpi-badge ${activeSummary?.balanced ? 'badge-ok' : 'badge-warn'}`}
               >
-                {pageData
-                  ? pageData.summary.balanced
+                {activeSummary
+                  ? activeSummary.balanced
                     ? 'BALANCED (Dr = Cr)'
                     : 'RBAC / FILTERED SUBSET'
                   : '—'}
@@ -691,18 +744,35 @@ export default function App() {
             </div>
           </section>
 
-          {/* Actions Bar (CSV Only) */}
+          {/* View Mode & Actions Bar (CSV Only) */}
           <section className="export-bar">
             <div className="export-group">
-              <span className="export-label">Journey 1 (Online Preview):</span>
-              <button
-                type="button"
-                className="btn btn-outline"
-                onClick={handleExportDisplayedCsv}
-                disabled={!pageData || pageData.rows.length === 0}
-              >
-                Download Page CSV
-              </button>
+              <div className="view-mode-toggle" role="group" aria-label="Explorer View Mode">
+                <button
+                  type="button"
+                  className={viewMode === 'pivot' ? 'active' : ''}
+                  onClick={() => setViewMode('pivot')}
+                >
+                  Pivot Drill-Down (HSBC Hierarchy)
+                </button>
+                <button
+                  type="button"
+                  className={viewMode === 'flat' ? 'active' : ''}
+                  onClick={() => setViewMode('flat')}
+                >
+                  Flat Paginated Table
+                </button>
+              </div>
+              {viewMode === 'flat' && (
+                <button
+                  type="button"
+                  className="btn btn-outline"
+                  onClick={handleExportDisplayedCsv}
+                  disabled={!pageData || pageData.rows.length === 0}
+                >
+                  Download Page CSV
+                </button>
+              )}
             </div>
 
             <div className="export-group">
@@ -726,95 +796,109 @@ export default function App() {
             </div>
           </section>
 
-          {/* AG Grid */}
-          <main className="grid-wrapper">
-            <AgGridReact<TrialBalanceRow>
-              ref={gridRef}
-              theme={themeQuartz}
-              rowData={pageData?.rows ?? []}
-              columnDefs={columnDefs}
-              defaultColDef={defaultColDef}
-              loading={loading}
-              animateRows={false}
-              getRowId={(params) => params.data.rowId}
-              onSortChanged={handleSortChanged}
+          {/* Pivot Drill-Down View vs Flat Paginated Table */}
+          {viewMode === 'pivot' ? (
+            <PivotDrilldownGrid
+              userId={currentUserId}
+              reportId={query.reportId}
+              provider={query.provider}
+              filters={activeFilters}
+              hierarchies={hierarchies}
+              onSummaryChange={handlePivotSummaryChange}
+              onExportBranch={handleExportBranchToS3}
             />
-          </main>
-
-          {/* Pagination Bar */}
-          <footer className="pagination-bar">
-            <div className="pagination-info">
-              Showing <strong>{startRow.toLocaleString()}</strong>&ndash;
-              <strong>{endRow.toLocaleString()}</strong> of{' '}
-              <strong>{totalRows.toLocaleString()}</strong> entitled rows (
-              <code>{query.reportId}</code> &middot; {query.provider})
-            </div>
-
-            <div className="pagination-controls">
-              <label className="page-size-select">
-                <span>Rows/page:</span>
-                <select
-                  value={query.pageSize}
-                  onChange={(e) =>
-                    setQuery((p) => ({ ...p, pageSize: Number(e.target.value), page: 1 }))
-                  }
-                >
-                  {PAGE_SIZES.map((sz) => (
-                    <option key={sz} value={sz}>
-                      {sz}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => goToPage(1)}
-                disabled={query.page <= 1 || loading}
-              >
-                &laquo; First
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => goToPage(query.page - 1)}
-                disabled={query.page <= 1 || loading}
-              >
-                &lsaquo; Prev
-              </button>
-
-              <form className="page-jump" onSubmit={handleJumpSubmit}>
-                <span>Page</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={Math.max(1, totalPages)}
-                  value={jumpPageInput}
-                  onChange={(e) => setJumpPageInput(e.target.value)}
-                  aria-label="Current Page"
+          ) : (
+            <>
+              <main className="grid-wrapper">
+                <AgGridReact<TrialBalanceRow>
+                  ref={gridRef}
+                  theme={themeQuartz}
+                  rowData={pageData?.rows ?? []}
+                  columnDefs={columnDefs}
+                  defaultColDef={defaultColDef}
+                  loading={loading}
+                  animateRows={false}
+                  getRowId={(params) => params.data.rowId}
+                  onSortChanged={handleSortChanged}
                 />
-                <span>of {Math.max(1, totalPages).toLocaleString()}</span>
-              </form>
+              </main>
 
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => goToPage(query.page + 1)}
-                disabled={query.page >= totalPages || loading}
-              >
-                Next &rsaquo;
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => goToPage(totalPages)}
-                disabled={query.page >= totalPages || loading}
-              >
-                Last &raquo;
-              </button>
-            </div>
-          </footer>
+              {/* Pagination Bar */}
+              <footer className="pagination-bar">
+                <div className="pagination-info">
+                  Showing <strong>{startRow.toLocaleString()}</strong>&ndash;
+                  <strong>{endRow.toLocaleString()}</strong> of{' '}
+                  <strong>{totalRows.toLocaleString()}</strong> entitled rows (
+                  <code>{query.reportId}</code> &middot; {query.provider})
+                </div>
+
+                <div className="pagination-controls">
+                  <label className="page-size-select">
+                    <span>Rows/page:</span>
+                    <select
+                      value={query.pageSize}
+                      onChange={(e) =>
+                        setQuery((p) => ({ ...p, pageSize: Number(e.target.value), page: 1 }))
+                      }
+                    >
+                      {PAGE_SIZES.map((sz) => (
+                        <option key={sz} value={sz}>
+                          {sz}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => goToPage(1)}
+                    disabled={query.page <= 1 || loading}
+                  >
+                    &laquo; First
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => goToPage(query.page - 1)}
+                    disabled={query.page <= 1 || loading}
+                  >
+                    &lsaquo; Prev
+                  </button>
+
+                  <form className="page-jump" onSubmit={handleJumpSubmit}>
+                    <span>Page</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={Math.max(1, totalPages)}
+                      value={jumpPageInput}
+                      onChange={(e) => setJumpPageInput(e.target.value)}
+                      aria-label="Current Page"
+                    />
+                    <span>of {Math.max(1, totalPages).toLocaleString()}</span>
+                  </form>
+
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => goToPage(query.page + 1)}
+                    disabled={query.page >= totalPages || loading}
+                  >
+                    Next &rsaquo;
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => goToPage(totalPages)}
+                    disabled={query.page >= totalPages || loading}
+                  >
+                    Last &raquo;
+                  </button>
+                </div>
+              </footer>
+            </>
+          )}
         </>
       )}
 

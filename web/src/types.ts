@@ -58,6 +58,68 @@ export interface RetentionPolicy {
   maxRuns: number;
 }
 
+export interface HierarchyLevel {
+  depth: number;
+  key: string;
+  label: string;
+}
+
+export interface HierarchyDefinition {
+  id: string;
+  name: string;
+  description: string;
+  segmentField: string;
+  levels: HierarchyLevel[];
+}
+
+export interface DrilldownConfig {
+  enabled: boolean;
+  hierarchies?: string[];
+}
+
+export interface DrilldownRequest {
+  hierarchies: string[];
+  path: string[];
+}
+
+export interface Breadcrumb {
+  nodeId: string;
+  code: string;
+  label: string;
+  hierarchyId: string;
+  levelLabel: string;
+  path: string[];
+}
+
+export interface DrilldownMeta {
+  hierarchies: string[];
+  path: string[];
+  currentHierarchyId?: string;
+  currentLevelLabel: string;
+  depth: number;
+  isLeafLevel: boolean;
+  breadcrumbs: Breadcrumb[];
+}
+
+export interface HierarchyNode {
+  nodeId: string;
+  code: string;
+  label: string;
+  hierarchyId: string;
+  segmentField: string;
+  levelName: string;
+  depth: number;
+  path: string[];
+  hasChildren: boolean;
+  childCount: number;
+  leafRowCount: number;
+  currency: string;
+  openingBalance: number;
+  debit: number;
+  credit: number;
+  closingBalance: number;
+}
+
 export interface ReportConfig {
   id: string;
   name: string;
@@ -70,6 +132,7 @@ export interface ReportConfig {
   fileFormat: FileFormat;
   schedule: ScheduleConfig;
   retention: RetentionPolicy;
+  drilldown?: DrilldownConfig;
   defaultPageSize: number;
   isSystem: boolean;
   createdAt: string;
@@ -145,6 +208,7 @@ export interface ReportSummary {
 export interface ReportQueryRequest {
   provider?: ProviderType;
   filters?: ReportFilters;
+  drilldown?: DrilldownRequest;
   sort?: SortSpec;
   page?: number;
   pageSize?: number;
@@ -155,6 +219,7 @@ export interface ReportQueryResponse {
   reportName: string;
   reportType: ReportType;
   provider: ProviderType;
+  mode: 'flat' | 'hierarchy';
   entityCode: string;
   fiscalPeriod: string;
   page: number;
@@ -163,6 +228,8 @@ export interface ReportQueryResponse {
   totalPages: number;
   sort: SortSpec;
   summary: ReportSummary;
+  drilldown?: DrilldownMeta;
+  nodes?: HierarchyNode[];
   rows: TrialBalanceRow[];
 }
 

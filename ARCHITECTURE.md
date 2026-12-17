@@ -238,6 +238,12 @@ erDiagram
 - **Numeric Precision**: The prototype uses `float64` to remain zero-dependency. In production, store amounts as BigQuery `NUMERIC`/`BIGNUMERIC` (or MaxCompute `DECIMAL(38,6)`) and represent them in Go using `shopspring/decimal` or scaled `int64` minor units.
 - **Connection Pooling**: Place **PgBouncer** in transaction-pooling mode in front of Postgres with `pgxpool` in Go so 3k concurrent HTTP requests share a small pool of Postgres connections.
 
+### 4.8 Multi-Segment Hierarchical Pivot Drill-Down (Excel Pivot at Scale)
+- **Flattened Bridge Dimension Tables (`migrations/003_hierarchies.sql`)**: Each chart segment (`seg2Account`, `seg3CostCenter`, etc.) maps to named hierarchies (`acct_ifrs_std` HSBC-style IFRS Financial Statement, `cc_org_tree` Cost Center Org Rollup) stored as flattened level rows (`l0, l1, l2, leaf`) synced to BigQuery/MaxCompute as broadcast-join dimension tables — eliminating recursive CTEs on billion-row fact tables.
+- **Lazy Server-Side `GROUP BY` per Expand**: Expanding `Balance Sheet` (`path: ["BS"]`) queries only its 3 immediate children (`Assets`, `Liabilities`, `Equity`) rather than loading millions of rows into the browser. Chained hierarchies (e.g. `["acct_ifrs_std", "cc_org_tree"]`) let users drill seamlessly from Financial Statement → Reporting Line → Operational GL Account → Cost Center Division → Leaf Operational/Contract Rows.
+- **RBAC Before Aggregation**: Entity and cost-center predicates filter rows *before* `GROUP BY`, guaranteeing every rolled-up statement total reflects only the user's entitled slice.
+- **AG Grid Enterprise Compatibility**: The `drilldown.path` contract maps 1-to-1 to AG Grid Enterprise Server-Side Row Model (`params.request.groupKeys`), so upgrading from AG Grid Community requires zero backend API changes.
+
 ---
 
 ## 5. REST API Reference
@@ -256,6 +262,7 @@ erDiagram
 | `GET` | `/api/v1/users` | List demo user profiles (prototype user switcher) | `200 {"users":[...]}` |
 | `GET` | `/api/v1/me` | Return authenticated caller's `UserProfile` & entitlements | `200`, `401` |
 | `GET` | `/api/v1/entities` | List legal entities **filtered by caller's `allowedEntities`** + fiscal periods | `200`, `401` |
+| `GET` | `/api/v1/hierarchies` | List available per-segment hierarchies (e.g. `acct_ifrs_std` HSBC IFRS Statement, `cc_org_tree` Cost Center Org; optional `?segment=`) | `200` |
 
 ---
 
@@ -264,22 +271,27 @@ erDiagram
 #### `POST /api/v1/reports/{reportId}/query`
 Executes a `ReportConfig` (system template like `rpt-tb-accounting`, `rpt-tb-contract`, `rpt-tb-wide-100`, or a user-saved report) in online paginated mode, merging any optional ad-hoc filter/sort/provider overrides on top of the saved config defaults and enforcing user entity + cost-center entitlements.
 
-**Request Body (`ReportQueryRequest` — all fields optional, inheriting defaults from `ReportConfig`):**
+**Request Body (`ReportQueryRequest` — omit `drilldown` for flat rows; pass `drilldown` for Excel-like pivot expansion):**
 ```json
 {
   "provider": "bigquery",
   "filters": {
     "entityCode": "US01",
     "fiscalPeriod": "2026-12",
-    "account": "100",
+    "account": "",
     "costCenter": "",
     "search": ""
   },
-  "sort": { "field": "seg2Account", "dir": "asc" },
+  "drilldown": {
+    "hierarchies": ["acct_ifrs_std", "cc_org_tree"],
+    "path": ["BS", "BS_ASSETS"]
+  },
+  "sort": { "field": "closingBalance", "dir": "desc" },
   "page": 1,
   "pageSize": 100
 }
 ```
+*(When `drilldown` is supplied and `len(path) < totalLevels`, the response returns `mode: "hierarchy"` with aggregated `nodes` + `breadcrumbs`. When `len(path) == totalLevels`, `drilldown.isLeafLevel` is `true` and paginated operational `rows` are returned. The same `drilldown` block can be passed to `POST /api/v1/reports/{reportId}/runs` to export only a specific hierarchy branch to S3 CSV.)*
 
 **Response (`200 OK` — `403` if caller lacks entity access, `404` if unknown `reportId`):**
 ```json

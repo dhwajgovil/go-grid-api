@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: go-grid-api-config
+  namespace: finance-reporting
+data:
+  PORT: "8080"
+  EXPORT_S3_BUCKET: "trial-balance-exports"
+  EXPORT_LOCAL_DIR: "/tmp/s3"
+  CORS_ORIGIN: "*"
+  # Future production BigQuery / Postgres non-secret settings:
+  # DATA_BACKEND: "bigquery"
+  # BQ_DATASET: "finance_prod"

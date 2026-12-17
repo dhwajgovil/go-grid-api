@@ -52,14 +52,21 @@ func (reg *ProviderRegistry) Resolve(p domain.ProviderType) TrialBalanceReposito
 // enforcing server-side user entity and cost-center access predicates.
 type MockTrialBalanceRepo struct {
 	currencyByEntity map[string]string
+	hierarchies      HierarchyRepository
 }
 
-func NewMockTrialBalanceRepo(entities []domain.Entity) *MockTrialBalanceRepo {
+func NewMockTrialBalanceRepo(entities []domain.Entity, hierarchies HierarchyRepository) *MockTrialBalanceRepo {
 	m := make(map[string]string, len(entities))
 	for _, e := range entities {
 		m[e.Code] = e.Currency
 	}
-	return &MockTrialBalanceRepo{currencyByEntity: m}
+	if hierarchies == nil {
+		hierarchies = NewInMemoryHierarchyRepo()
+	}
+	return &MockTrialBalanceRepo{
+		currencyByEntity: m,
+		hierarchies:      hierarchies,
+	}
 }
 
 var (
@@ -205,7 +212,7 @@ func matchesFilter(row domain.TrialBalanceRow, q domain.TrialBalanceQuery) bool 
 	return true
 }
 
-func (r *MockTrialBalanceRepo) filteredRows(ctx context.Context, q domain.TrialBalanceQuery, includeWideExtra bool) ([]domain.TrialBalanceRow, domain.ReportSummary, error) {
+func (r *MockTrialBalanceRepo) filteredRows(ctx context.Context, q domain.TrialBalanceQuery, steps []HierarchyStep, path []string, includeWideExtra bool) ([]domain.TrialBalanceRow, domain.ReportSummary, error) {
 	totalSynth := r.rowCountForType(q.ReportType)
 	rows := make([]domain.TrialBalanceRow, 0, totalSynth)
 	ccy := r.currencyByEntity[q.EntityCode]
@@ -223,6 +230,9 @@ func (r *MockTrialBalanceRepo) filteredRows(ctx context.Context, q domain.TrialB
 		// Build without wide map during filter scan to keep memory/CPU low; populate wide cols for matched rows below
 		row := r.buildRow(q.EntityCode, q.FiscalPeriod, q.ReportType, i, false)
 		if !matchesFilter(row, q) {
+			continue
+		}
+		if len(path) > 0 && !r.hierarchies.MatchesPath(row, steps, path) {
 			continue
 		}
 		if includeWideExtra && q.ReportType == domain.ReportTypeWide100 {
@@ -246,12 +256,217 @@ func (r *MockTrialBalanceRepo) filteredRows(ctx context.Context, q domain.TrialB
 }
 
 func (r *MockTrialBalanceRepo) QueryPage(ctx context.Context, q domain.TrialBalanceQuery) (domain.ReportQueryResponse, error) {
-	// Skip populating 85 extra map keys until we slice the requested page!
-	rows, summary, err := r.filteredRows(ctx, q, false)
+	if q.Drilldown != nil {
+		return r.queryHierarchy(ctx, q)
+	}
+
+	// Flat mode: skip populating 85 extra map keys until we slice the requested page!
+	rows, summary, err := r.filteredRows(ctx, q, nil, nil, false)
 	if err != nil {
 		return domain.ReportQueryResponse{}, err
 	}
 
+	return r.buildPaginatedRowResponse(q, "flat", nil, rows, summary), nil
+}
+
+func (r *MockTrialBalanceRepo) queryHierarchy(ctx context.Context, q domain.TrialBalanceQuery) (domain.ReportQueryResponse, error) {
+	hierIDs := q.Drilldown.Hierarchies
+	if len(hierIDs) == 0 {
+		hierIDs = []string{"acct_ifrs_std"}
+	}
+	steps, err := r.hierarchies.ResolveSteps(hierIDs)
+	if err != nil {
+		return domain.ReportQueryResponse{}, err
+	}
+	path := q.Drilldown.Path
+	if path == nil {
+		path = []string{}
+	}
+	breadcrumbs := r.hierarchies.BuildBreadcrumbs(steps, path)
+
+	// If path has reached the bottom of all selected hierarchies, return paginated leaf rows!
+	if len(path) >= len(steps) {
+		rows, summary, err := r.filteredRows(ctx, q, steps, path, false)
+		if err != nil {
+			return domain.ReportQueryResponse{}, err
+		}
+		meta := &domain.DrilldownMeta{
+			Hierarchies:       hierIDs,
+			Path:              path,
+			CurrentLevelLabel: "Operational / Contract Detail Rows",
+			Depth:             len(steps),
+			IsLeafLevel:       true,
+			Breadcrumbs:       breadcrumbs,
+		}
+		return r.buildPaginatedRowResponse(q, "hierarchy", meta, rows, summary), nil
+	}
+
+	// Otherwise, run targeted GROUP BY on steps[len(path)] over RBAC-filtered & path-filtered rows
+	currentStep := steps[len(path)]
+	hasNextStep := len(path)+1 < len(steps)
+	var nextStep HierarchyStep
+	if hasNextStep {
+		nextStep = steps[len(path)+1]
+	}
+
+	ccy := r.currencyByEntity[q.EntityCode]
+	if ccy == "" {
+		ccy = "USD"
+	}
+	summary := domain.ReportSummary{Currency: ccy}
+
+	type groupAccum struct {
+		node         domain.HierarchyNode
+		distinctNext map[string]struct{}
+	}
+	groups := make(map[string]*groupAccum)
+
+	totalSynth := r.rowCountForType(q.ReportType)
+	for i := 0; i < totalSynth; i++ {
+		if i%4096 == 0 {
+			if err := ctx.Err(); err != nil {
+				return domain.ReportQueryResponse{}, err
+			}
+		}
+		row := r.buildRow(q.EntityCode, q.FiscalPeriod, q.ReportType, i, false)
+		if !matchesFilter(row, q) {
+			continue
+		}
+		if len(path) > 0 && !r.hierarchies.MatchesPath(row, steps, path) {
+			continue
+		}
+
+		summary.OpeningBalance += row.OpeningBalance
+		summary.Debit += row.Debit
+		summary.Credit += row.Credit
+		summary.ClosingBalance += row.ClosingBalance
+
+		code, label, sortOrder := r.hierarchies.EvaluateStep(row, currentStep)
+		acc, ok := groups[code]
+		if !ok {
+			nodePath := make([]string, len(path)+1)
+			copy(nodePath, path)
+			nodePath[len(path)] = code
+			acc = &groupAccum{
+				node: domain.HierarchyNode{
+					NodeID:       code,
+					Code:         code,
+					Label:        label,
+					HierarchyID:  currentStep.HierarchyID,
+					SegmentField: currentStep.SegmentField,
+					LevelName:    currentStep.LevelLabel,
+					Depth:        currentStep.GlobalDepth,
+					Path:         nodePath,
+					HasChildren:  true, // either next hierarchy level or leaf detail rows
+					Currency:     ccy,
+					SortOrder:    sortOrder,
+				},
+				distinctNext: make(map[string]struct{}),
+			}
+			groups[code] = acc
+		}
+
+		acc.node.OpeningBalance += row.OpeningBalance
+		acc.node.Debit += row.Debit
+		acc.node.Credit += row.Credit
+		acc.node.ClosingBalance += row.ClosingBalance
+		acc.node.LeafRowCount++
+		if sortOrder < acc.node.SortOrder {
+			acc.node.SortOrder = sortOrder
+		}
+
+		if hasNextStep {
+			nextCode, _, _ := r.hierarchies.EvaluateStep(row, nextStep)
+			acc.distinctNext[nextCode] = struct{}{}
+		}
+	}
+
+	summary.OpeningBalance = round2(summary.OpeningBalance)
+	summary.Debit = round2(summary.Debit)
+	summary.Credit = round2(summary.Credit)
+	summary.ClosingBalance = round2(summary.ClosingBalance)
+	summary.Balanced = math.Abs(summary.Debit-summary.Credit) < 0.01
+
+	allNodes := make([]domain.HierarchyNode, 0, len(groups))
+	for _, acc := range groups {
+		acc.node.OpeningBalance = round2(acc.node.OpeningBalance)
+		acc.node.Debit = round2(acc.node.Debit)
+		acc.node.Credit = round2(acc.node.Credit)
+		acc.node.ClosingBalance = round2(acc.node.ClosingBalance)
+		if hasNextStep {
+			acc.node.ChildCount = len(acc.distinctNext)
+		} else {
+			acc.node.ChildCount = acc.node.LeafRowCount
+		}
+		allNodes = append(allNodes, acc.node)
+	}
+
+	SortHierarchyNodes(allNodes, q.SortBy, q.SortDir)
+
+	totalNodes := len(allNodes)
+	totalPages := 0
+	if totalNodes > 0 {
+		totalPages = (totalNodes + q.PageSize - 1) / q.PageSize
+	}
+	page := q.Page
+	if page < 1 {
+		page = 1
+	}
+	if totalPages > 0 && page > totalPages {
+		page = totalPages
+	}
+	start := (page - 1) * q.PageSize
+	if start > totalNodes {
+		start = totalNodes
+	}
+	end := start + q.PageSize
+	if end > totalNodes {
+		end = totalNodes
+	}
+	pageNodes := make([]domain.HierarchyNode, end-start)
+	copy(pageNodes, allNodes[start:end])
+
+	prov := q.Provider
+	if prov == "" {
+		prov = domain.ProviderMock
+	}
+
+	return domain.ReportQueryResponse{
+		EntityCode:   q.EntityCode,
+		FiscalPeriod: q.FiscalPeriod,
+		ReportType:   q.ReportType,
+		Provider:     prov,
+		Mode:         "hierarchy",
+		Page:         page,
+		PageSize:     q.PageSize,
+		TotalRows:    totalNodes,
+		TotalPages:   totalPages,
+		Sort: domain.SortSpec{
+			Field: q.SortBy,
+			Dir:   q.SortDir,
+		},
+		Summary: summary,
+		Drilldown: &domain.DrilldownMeta{
+			Hierarchies:        hierIDs,
+			Path:               path,
+			CurrentHierarchyID: currentStep.HierarchyID,
+			CurrentLevelLabel:  currentStep.LevelLabel,
+			Depth:              currentStep.GlobalDepth,
+			IsLeafLevel:        false,
+			Breadcrumbs:        breadcrumbs,
+		},
+		Nodes: pageNodes,
+		Rows:  []domain.TrialBalanceRow{},
+	}, nil
+}
+
+func (r *MockTrialBalanceRepo) buildPaginatedRowResponse(
+	q domain.TrialBalanceQuery,
+	mode string,
+	drillMeta *domain.DrilldownMeta,
+	rows []domain.TrialBalanceRow,
+	summary domain.ReportSummary,
+) domain.ReportQueryResponse {
 	totalRows := len(rows)
 	totalPages := 0
 	if totalRows > 0 {
@@ -278,10 +493,8 @@ func (r *MockTrialBalanceRepo) QueryPage(ctx context.Context, q domain.TrialBala
 	pageRows := make([]domain.TrialBalanceRow, end-start)
 	copy(pageRows, rows[start:end])
 
-	// Hydrate 85 extra attributes only for rows on this page (O(pageSize))
 	if q.ReportType == domain.ReportTypeWide100 {
 		for idx := range pageRows {
-			// Reconstruct deterministic index from RowID suffix
 			var rowNum int
 			if n, _ := fmt.Sscanf(pageRows[idx].RowID[len(pageRows[idx].RowID)-7:], "%d", &rowNum); n == 1 && rowNum > 0 {
 				pageRows[idx] = r.buildRow(q.EntityCode, q.FiscalPeriod, q.ReportType, rowNum-1, true)
@@ -299,6 +512,7 @@ func (r *MockTrialBalanceRepo) QueryPage(ctx context.Context, q domain.TrialBala
 		FiscalPeriod: q.FiscalPeriod,
 		ReportType:   q.ReportType,
 		Provider:     prov,
+		Mode:         mode,
 		Page:         page,
 		PageSize:     q.PageSize,
 		TotalRows:    totalRows,
@@ -307,12 +521,24 @@ func (r *MockTrialBalanceRepo) QueryPage(ctx context.Context, q domain.TrialBala
 			Field: q.SortBy,
 			Dir:   q.SortDir,
 		},
-		Summary: summary,
-		Rows:    pageRows,
-	}, nil
+		Summary:   summary,
+		Drilldown: drillMeta,
+		Rows:      pageRows,
+	}
 }
 
 func (r *MockTrialBalanceRepo) StreamRows(ctx context.Context, q domain.TrialBalanceQuery, maxRows int, emit func(domain.TrialBalanceRow) error) error {
+	var steps []HierarchyStep
+	var path []string
+	if q.Drilldown != nil && len(q.Drilldown.Path) > 0 {
+		var err error
+		steps, err = r.hierarchies.ResolveSteps(q.Drilldown.Hierarchies)
+		if err != nil {
+			return err
+		}
+		path = q.Drilldown.Path
+	}
+
 	// Stream row-by-row when unsorted, or sort first if explicit sortBy is requested.
 	if q.SortBy == "" {
 		totalSynth := r.rowCountForType(q.ReportType)
@@ -327,6 +553,9 @@ func (r *MockTrialBalanceRepo) StreamRows(ctx context.Context, q domain.TrialBal
 			if !matchesFilter(row, q) {
 				continue
 			}
+			if len(path) > 0 && !r.hierarchies.MatchesPath(row, steps, path) {
+				continue
+			}
 			if err := emit(row); err != nil {
 				return err
 			}
@@ -338,7 +567,7 @@ func (r *MockTrialBalanceRepo) StreamRows(ctx context.Context, q domain.TrialBal
 		return nil
 	}
 
-	rows, _, err := r.filteredRows(ctx, q, false)
+	rows, _, err := r.filteredRows(ctx, q, steps, path, false)
 	if err != nil {
 		return err
 	}
